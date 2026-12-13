@@ -1,13 +1,13 @@
-const { 
-  Client, 
-  GatewayIntentBits, 
-  ActionRowBuilder, 
-  ButtonBuilder, 
-  ButtonStyle, 
-  ModalBuilder, 
-  TextInputBuilder, 
-  TextInputStyle, 
-  EmbedBuilder, 
+const {
+  Client,
+  GatewayIntentBits,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  EmbedBuilder,
   Events,
   SlashCommandBuilder,
   REST,
@@ -38,23 +38,52 @@ const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.GuildMembers,
     GatewayIntentBits.MessageContent
   ]
 });
 
 const activeSessions = new Map();
+const sessionsById = new Map();
 
 process.on('unhandledRejection', (error) => console.error('Hệ thống bắt Unhandled Rejection:', error));
 process.on('uncaughtException', (error) => console.error('Hệ thống bắt Uncaught Exception:', error));
 
 // ===== CÁC HÀM HỖ TRỢ =====
 
+function generateSessionId() {
+  const rand = Math.floor(1000 + Math.random() * 9000);
+  return `${Date.now().toString().slice(-6)}${rand}`;
+}
+
+function getVotedUserIds(session) {
+  const voted = new Set();
+  if (!session) return voted;
+
+  CLASSES.forEach(c => {
+    const list = session.members?.[c.id] || [];
+    list.forEach(m => voted.add(m.userId));
+  });
+
+  (session.busyList || []).forEach(b => voted.add(b.userId));
+  return voted;
+}
+
+async function getUnvotedMembersForRole(guild, session, role) {
+  await guild.members.fetch();
+  const votedIds = getVotedUserIds(session);
+
+  return role.members
+    .filter(member => !member.user.bot && !votedIds.has(member.id))
+    .map(member => member);
+}
+
 function buildSessionJSON(session) {
   const jsonOutput = {
     session_id: session.id,
     title: session.title,
     created_by: session.creatorId,
-    created_at: session.id ? new Date(Number(session.id)).toISOString() : new Date().toISOString(),
+    created_at: session.createdAt || new Date().toISOString(),
     is_open: session.isOpen,
     expires_at: session.expiresAt ? new Date(session.expiresAt).toISOString() : null,
     members: session.members || {},
@@ -84,6 +113,7 @@ function buildEmbed(session) {
     .setThumbnail(BANNER_IMAGE)
     .setColor(session.isOpen ? '#0099FF' : '#FF0000')
     .addFields(
+      { name: '🆔 ID Phiên', value: `\`${session.id}\``, inline: true },
       { name: '📌 Trạng thái', value: session.isOpen ? '🟢 **ĐANG MỞ BÁO DANH**' : '🔴 **ĐÃ ĐÓNG**', inline: true },
       { name: '⏳ Thời hạn', value: session.expiresAt ? `<t:${Math.floor(session.expiresAt / 1000)}:R>` : 'Không giới hạn', inline: true },
       { name: `👥 Tổng số tham gia: **${total}** người`, value: '─────────────────────────────', inline: false }
@@ -100,7 +130,7 @@ function buildEmbed(session) {
     embed.addFields({ name: `${getEmojiString(c.emoji)} ${c.name} (${list.length})`, value: text, inline: true });
   });
 
-  embed.setFooter({ text: `Cập nhật lúc: ${new Date().toLocaleTimeString('vi-VN')}` });
+  embed.setFooter({ text: `ID: ${session.id} • Cập nhật lúc: ${new Date().toLocaleTimeString('vi-VN')}` });
   return embed;
 }
 
@@ -112,13 +142,13 @@ function buildSummaryEmbed(session) {
     .setTitle(`📊 TỔNG KẾT ĐIỂM DANH: ${session.title}`)
     .setThumbnail(BANNER_IMAGE)
     .setColor('#00FF66')
-    .setDescription(`🔒 **Phiên điểm danh đã chính thức khép lại!**\nThống kê tổng hợp số lượng đệ tử các môn phái tham gia:`)
+    .setDescription(`🆔 **ID Phiên:** \`${session.id}\`\n🔒 **Phiên điểm danh đã chính thức khép lại!**\nThống kê tổng hợp số lượng đệ tử các môn phái tham gia:`)
     .addFields(
       { name: '👥 Tổng người tham gia', value: `**${total}** thành viên`, inline: true },
       { name: '⚠️ Tổng số báo bận', value: `**${session.busyList?.length || 0}** người`, inline: true }
     );
 
-  let classSummaryText = CLASSES.map(c => {
+  const classSummaryText = CLASSES.map(c => {
     const count = session.members?.[c.id]?.length || 0;
     return `${getEmojiString(c.emoji)} **${c.name}**: \`${count}\` đệ tử`;
   }).join('\n');
@@ -130,7 +160,7 @@ function buildSummaryEmbed(session) {
     embed.addFields({ name: '📝 Danh sách báo bận chi tiết', value: busySummary, inline: false });
   }
 
-  embed.setFooter({ text: `Hoàn tất tổng kết lúc: ${new Date().toLocaleTimeString('vi-VN')}` });
+  embed.setFooter({ text: `ID: ${session.id} • Hoàn tất tổng kết lúc: ${new Date().toLocaleTimeString('vi-VN')}` });
   return embed;
 }
 
@@ -181,10 +211,31 @@ client.on(Events.ClientReady, async () => {
       body: [
         new SlashCommandBuilder()
           .setName('tao-phien')
-          .setDescription('Tạo phiên điểm danh Bang chiến')
+          .setDescription('Tạo phiên điểm danh Bang chiến kèm ID')
           .addStringOption(opt => opt.setName('ten').setDescription('Tên phiên điểm danh').setRequired(true))
           .addNumberOption(opt => opt.setName('gio').setDescription('Thời gian mở (giờ)').setRequired(false))
-          .addChannelOption(opt => opt.setName('kenh').setDescription('Kênh gửi bảng').addChannelTypes(ChannelType.GuildText).setRequired(false))
+          .addChannelOption(opt => opt.setName('kenh').setDescription('Kênh gửi bảng').addChannelTypes(ChannelType.GuildText).setRequired(false)),
+
+        new SlashCommandBuilder()
+          .setName('check-vote')
+          .setDescription('Kiểm tra trạng thái vote của một role theo ID bảng')
+          .addStringOption(opt => opt.setName('id').setDescription('ID bảng vote đã tạo').setRequired(true))
+          .addRoleOption(opt => opt.setName('role').setDescription('Role cần kiểm tra').setRequired(true)),
+
+        new SlashCommandBuilder()
+          .setName('ping-chua-vote')
+          .setDescription('Ping những người chưa vote theo ID bảng kèm lời nhắn')
+          .addStringOption(opt => opt.setName('id').setDescription('ID bảng vote').setRequired(true))
+          .addStringOption(opt => opt.setName('loi_nhan').setDescription('Lời nhắn gửi kèm khi ping').setRequired(true))
+          .addRoleOption(opt => opt.setName('role').setDescription('Lọc lại theo role cụ thể (tùy chọn)').setRequired(false)),
+
+        new SlashCommandBuilder()
+          .setName('noi')
+          .setDescription('Nhờ bot nói hộ nội dung')
+          .addStringOption(opt => opt.setName('noidung').setDescription('Nội dung bot cần nói').setRequired(true))
+          .addChannelOption(opt => opt.setName('kenh').setDescription('Kênh muốn gửi (mặc định kênh hiện tại)').addChannelTypes(ChannelType.GuildText).setRequired(false))
+          .addStringOption(opt => opt.setName('tra_loi_id').setDescription('ID tin nhắn muốn bot trả lời (tùy chọn)').setRequired(false))
+          .addAttachmentOption(opt => opt.setName('anh').setDescription('Ảnh đính kèm (tùy chọn)').setRequired(false))
       ]
     });
     console.log('✅ Đã cập nhật xong hệ thống Slash Command!');
@@ -206,29 +257,38 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const hours = interaction.options.getNumber('gio');
         const channel = interaction.options.getChannel('kenh') || interaction.channel;
 
-        await interaction.reply({ content: `⏳ Đang tạo phiên điểm danh...`, ephemeral: true });
+        await interaction.reply({ content: '⏳ Đang tạo phiên điểm danh...', ephemeral: true });
 
         const expiresAt = hours ? Date.now() + (hours * 3600 * 1000) : null;
+        const sessionId = generateSessionId();
         const session = {
-          id: Date.now().toString(),
+          id: sessionId,
+          createdAt: new Date().toISOString(),
           creatorId: interaction.user.id,
           title,
           isOpen: true,
           expiresAt,
           members: {},
-          busyList: []
+          busyList: [],
+          lastCheckedRoleId: null,
+          lastUnvotedIds: []
         };
         CLASSES.forEach(c => session.members[c.id] = []);
 
         const sentMsg = await channel.send({
+          content: `🆔 **ID Bảng Vote:** \`${sessionId}\``,
           embeds: [buildEmbed(session)],
           components: buildComponents(true)
         });
 
         session.messageId = sentMsg.id;
+        session.channelId = channel.id;
         activeSessions.set(sentMsg.id, session);
+        sessionsById.set(sessionId, session);
 
-        await interaction.editReply({ content: `✅ Đã tạo bảng điểm danh thành công tại <#${channel.id}>!` });
+        await interaction.editReply({
+          content: `✅ Đã tạo bảng điểm danh tại <#${channel.id}> với ID: \`${sessionId}\``
+        });
 
         if (expiresAt) {
           setTimeout(async () => {
@@ -237,12 +297,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
               try {
                 const msg = await channel.messages.fetch(sentMsg.id);
                 if (msg) {
-                  await msg.edit({ content: '⏰ **Phiên điểm danh đã tự động ĐÓNG!**', embeds: [buildEmbed(session)], components: buildComponents(false) });
+                  await msg.edit({
+                    content: `⏰ **Phiên điểm danh (\`${session.id}\`) đã tự động ĐÓNG!**`,
+                    embeds: [buildEmbed(session)],
+                    components: buildComponents(false)
+                  });
                   const jsonAttachment = createJSONAttachment(session);
-                  await channel.send({ 
-                    content: '📄 **Dữ liệu điểm danh dạng JSON:**',
-                    embeds: [buildSummaryEmbed(session)], 
-                    files: [jsonAttachment] 
+                  await channel.send({
+                    content: `📄 **Dữ liệu điểm danh dạng JSON (ID: \`${session.id}\`):**`,
+                    embeds: [buildSummaryEmbed(session)],
+                    files: [jsonAttachment]
                   });
                 }
               } catch (err) {}
@@ -250,6 +314,134 @@ client.on(Events.InteractionCreate, async (interaction) => {
           }, hours * 3600 * 1000);
         }
         return;
+      }
+
+      if (commandName === 'check-vote') {
+        const sessionId = interaction.options.getString('id').trim();
+        const role = interaction.options.getRole('role');
+
+        await interaction.deferReply({ ephemeral: true });
+
+        const session = sessionsById.get(sessionId);
+        if (!session) {
+          return await interaction.editReply({
+            content: `❌ Không tìm thấy bảng vote nào có ID \`${sessionId}\` (hoặc bot vừa khởi động lại).`
+          });
+        }
+
+        const unvotedMembers = await getUnvotedMembersForRole(interaction.guild, session, role);
+        const totalRoleMembers = role.members.filter(m => !m.user.bot).size;
+        const votedCount = Math.max(0, totalRoleMembers - unvotedMembers.length);
+
+        session.lastCheckedRoleId = role.id;
+        session.lastUnvotedIds = unvotedMembers.map(m => m.id);
+
+        const unvotedText = unvotedMembers.length > 0
+          ? unvotedMembers.map((m, idx) => `${idx + 1}. <@${m.id}>`).join('\n').slice(0, 1000)
+          : '🎉 Tất cả thành viên có role này đã vote!';
+
+        const embed = new EmbedBuilder()
+          .setTitle(`📋 CHECK VOTE ROLE: ${role.name}`)
+          .setColor('#FFA500')
+          .addFields(
+            { name: '🆔 ID Phiên', value: `\`${session.id}\``, inline: true },
+            { name: '📌 Tên Phiên', value: session.title, inline: true },
+            { name: '📊 Tiến độ', value: `**${votedCount}/${totalRoleMembers}** đã vote`, inline: true },
+            { name: `❌ Chưa vote (${unvotedMembers.length})`, value: unvotedText, inline: false }
+          )
+          .setFooter({ text: `Dùng /ping-chua-vote id:${session.id} loi_nhan:... để ping danh sách này` });
+
+        return await interaction.editReply({ embeds: [embed] });
+      }
+
+      if (commandName === 'ping-chua-vote') {
+        const sessionId = interaction.options.getString('id').trim();
+        const message = interaction.options.getString('loi_nhan');
+        const role = interaction.options.getRole('role');
+
+        await interaction.deferReply({ ephemeral: true });
+
+        const session = sessionsById.get(sessionId);
+        if (!session) {
+          return await interaction.editReply({
+            content: `❌ Không tìm thấy bảng vote nào có ID \`${sessionId}\`.`
+          });
+        }
+
+        let targetIds = [];
+        if (role) {
+          const unvotedMembers = await getUnvotedMembersForRole(interaction.guild, session, role);
+          targetIds = unvotedMembers.map(m => m.id);
+        } else if (Array.isArray(session.lastUnvotedIds) && session.lastUnvotedIds.length > 0) {
+          const votedIds = getVotedUserIds(session);
+          targetIds = session.lastUnvotedIds.filter(id => !votedIds.has(id));
+        } else {
+          return await interaction.editReply({
+            content: `⚠️ Bạn chưa chạy \`/check-vote\` cho ID \`${sessionId}\` và cũng chưa chọn \`role\`. Vui lòng chạy \`/check-vote\` trước hoặc truyền thêm tham số \`role\`.`
+          });
+        }
+
+        if (targetIds.length === 0) {
+          return await interaction.editReply({
+            content: `✅ Không còn ai trong danh sách cần ping cho phiên \`${sessionId}\`.`
+          });
+        }
+
+        const mentions = targetIds.map(id => `<@${id}>`);
+        const header = `📣 **Nhắc nhở vote phiên \`${session.id}\` (${session.title}):**\n💬 *${message}*\n\n`;
+
+        // Chia nhỏ tin nhắn nếu vượt giới hạn 2000 ký tự của Discord
+        let chunk = header;
+        for (const mention of mentions) {
+          if ((chunk + mention + ' ').length > 1950) {
+            await interaction.channel.send({
+              content: chunk.trim(),
+              allowedMentions: { users: targetIds }
+            });
+            chunk = '';
+          }
+          chunk += `${mention} `;
+        }
+
+        if (chunk.trim().length > 0) {
+          await interaction.channel.send({
+            content: chunk.trim(),
+            allowedMentions: { users: targetIds }
+          });
+        }
+
+        return await interaction.editReply({
+          content: `✅ Đã ping **${targetIds.length}** người chưa vote tại <#${interaction.channel.id}>.`
+        });
+      }
+
+      if (commandName === 'noi') {
+        const content = interaction.options.getString('noidung');
+        const targetChannel = interaction.options.getChannel('kenh') || interaction.channel;
+        const replyToId = interaction.options.getString('tra_loi_id');
+        const attachment = interaction.options.getAttachment('anh');
+
+        await interaction.deferReply({ ephemeral: true });
+
+        const payload = { content };
+        if (attachment) {
+          payload.files = [attachment];
+        }
+        if (replyToId) {
+          try {
+            const targetMsg = await targetChannel.messages.fetch(replyToId.trim());
+            payload.reply = { messageReference: targetMsg.id };
+          } catch (e) {
+            return await interaction.editReply({
+              content: `❌ Không tìm thấy tin nhắn có ID \`${replyToId}\` trong <#${targetChannel.id}>.`
+            });
+          }
+        }
+
+        await targetChannel.send(payload);
+        return await interaction.editReply({
+          content: `✅ Đã gửi tin nhắn tới <#${targetChannel.id}>.`
+        });
       }
     }
 
@@ -266,13 +458,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const isOwner = session.creatorId === interaction.user.id;
         const isServerOwner = interaction.guild?.ownerId === interaction.user.id;
         const isAdmin = interaction.memberPermissions?.has(PermissionsBitField.Flags.Administrator);
-        const hasManagerRole = interaction.member?.roles?.cache.some(r => 
+        const hasManagerRole = interaction.member?.roles?.cache.some(r =>
           ['điều phối', 'quản lý', 'quản lí', 'dieu phoi', 'quan ly'].includes(r.name.toLowerCase())
         );
 
         if (!isOwner && !isServerOwner && !isAdmin && !hasManagerRole) {
-          return await interaction.editReply({ 
-            content: '🚫 **Chỉ Chủ Server, Người Tạo Phiên, Điều Phối hoặc Quản Lý mới có thể mở menu này!**' 
+          return await interaction.editReply({
+            content: '🚫 **Chỉ Chủ Server, Người Tạo Phiên, Điều Phối hoặc Quản Lý mới có thể mở menu này!**'
           });
         }
 
@@ -310,13 +502,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
           try {
             const msg = await interaction.channel.messages.fetch(targetSession.messageId);
             if (msg) {
-              await msg.edit({ content: '🛑 **Phiên điểm danh đã được ĐÓNG bởi Quản Trị Viên!**', embeds: [buildEmbed(targetSession)], components: buildComponents(false) });
+              await msg.edit({
+                content: `🛑 **Phiên điểm danh (\`${targetSession.id}\`) đã được ĐÓNG bởi Quản Trị Viên!**`,
+                embeds: [buildEmbed(targetSession)],
+                components: buildComponents(false)
+              });
             }
             const jsonAttachment = createJSONAttachment(targetSession);
-            await interaction.channel.send({ 
-              content: '📄 **Dữ liệu điểm danh dạng JSON:**',
-              embeds: [buildSummaryEmbed(targetSession)], 
-              files: [jsonAttachment] 
+            await interaction.channel.send({
+              content: `📄 **Dữ liệu điểm danh dạng JSON (ID: \`${targetSession.id}\`):**`,
+              embeds: [buildSummaryEmbed(targetSession)],
+              files: [jsonAttachment]
             });
           } catch (e) {}
         }
@@ -383,7 +579,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         try {
           await interaction.message.edit({ embeds: [buildEmbed(session)] });
         } catch (e) {}
-        return await interaction.followUp({ content: `✅ Đã ghi nhận điểm danh!`, ephemeral: true });
+        return await interaction.followUp({ content: '✅ Đã ghi nhận điểm danh!', ephemeral: true });
       }
 
       if (interaction.isButton() && interaction.customId === 'a_busy') {
@@ -419,7 +615,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         try {
           await interaction.message.edit({ embeds: [buildEmbed(session)] });
         } catch (e) {}
-        return await interaction.followUp({ content: `⌛ Đã ghi nhận báo bận!`, ephemeral: true });
+        return await interaction.followUp({ content: '⌛ Đã ghi nhận báo bận!', ephemeral: true });
       }
 
       if (interaction.isButton() && interaction.customId === 'a_cancelbusy') {
@@ -448,7 +644,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return await interaction.followUp({ content: '❌ Đã hủy đăng ký điểm danh!', ephemeral: true });
       }
     }
-
   } catch (err) {
     console.error('Lỗi khi xử lý Interaction:', err);
   }
