@@ -1,20 +1,21 @@
-const { 
-  Client, 
-  GatewayIntentBits, 
-  ActionRowBuilder, 
-  ButtonBuilder, 
-  ButtonStyle, 
-  ModalBuilder, 
-  TextInputBuilder, 
-  TextInputStyle, 
-  EmbedBuilder, 
+const {
+  Client,
+  GatewayIntentBits,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  EmbedBuilder,
   Events,
   SlashCommandBuilder,
   REST,
   Routes,
   PermissionsBitField,
   ChannelType,
-  AttachmentBuilder
+  AttachmentBuilder,
+  RoleSelectMenuBuilder
 } = require('discord.js');
 
 // ⚠️ Bot sử dụng Process Environment Variable TOKEN
@@ -38,11 +39,16 @@ const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent
+    GatewayIntentBits.MessageContent,
+    // ⚠️ Cần bật "Server Members Intent" trong Discord Developer Portal để check/nhắc vote đầy đủ nhất
+    GatewayIntentBits.GuildMembers
   ]
 });
 
 const activeSessions = new Map();
+// Cache thời điểm fetch members theo guild để tránh spam API / bị treo
+const memberFetchTimestamps = new Map();
+const MEMBER_CACHE_TTL_MS = 30 * 1000;
 
 process.on('unhandledRejection', (error) => console.error('Hệ thống bắt Unhandled Rejection:', error));
 process.on('uncaughtException', (error) => console.error('Hệ thống bắt Uncaught Exception:', error));
@@ -75,63 +81,279 @@ function getEmojiString(emoji) {
   return /^\d+$/.test(emoji) ? `<:custom:${emoji}>` : emoji;
 }
 
+function getVotedCounts(session) {
+  let attending = 0;
+  CLASSES.forEach(c => {
+    attending += (session.members?.[c.id]?.length || 0);
+  });
+  const busy = session.busyList?.length || 0;
+  return { attending, busy, totalVoted: attending + busy };
+}
+
+function getVotedUserIds(session) {
+  const ids = new Set();
+  CLASSES.forEach(c => {
+    (session.members?.[c.id] || []).forEach(m => ids.add(m.userId));
+  });
+  (session.busyList || []).forEach(b => ids.add(b.userId));
+  return ids;
+}
+
+function hasAdminPermission(interaction, session) {
+  const isOwner = session.creatorId === interaction.user.id;
+  const isServerOwner = interaction.guild?.ownerId === interaction.user.id;
+  const isAdmin = interaction.memberPermissions?.has(PermissionsBitField.Flags.Administrator);
+  const hasManagerRole = interaction.member?.roles?.cache.some(r =>
+    ['điều phối', 'quản lý', 'quản lí', 'dieu phoi', 'quan ly'].includes(r.name.toLowerCase())
+  );
+  return Boolean(isOwner || isServerOwner || isAdmin || hasManagerRole);
+}
+
+function makeProgressBar(current, total, size = 12) {
+  if (!total || total <= 0) return '░'.repeat(size);
+  const ratio = Math.max(0, Math.min(1, current / total));
+  const filled = Math.round(ratio * size);
+  return '█'.repeat(filled) + '░'.repeat(size - filled);
+}
+
+function truncateFieldLines(lines, maxChars = 1000) {
+  if (!lines || lines.length === 0) return '*Chưa có ai*';
+  const out = [];
+  let len = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const remaining = lines.length - i;
+    const suffix = `\n*... và ${remaining} người nữa*`;
+    if (len + line.length + 1 > maxChars - (i < lines.length - 1 ? suffix.length : 0)) {
+      out.push(`*... và ${remaining} người nữa*`);
+      break;
+    }
+    out.push(line);
+    len += line.length + 1;
+  }
+  return out.join('\n') || '*Chưa có ai*';
+}
+
+function chunkMentions(userIds, maxChars = 1600) {
+  const chunks = [];
+  let current = '';
+  for (const id of userIds) {
+    const tag = `<@${id}>`;
+    if (current.length + tag.length + 1 > maxChars) {
+      if (current.trim()) chunks.push(current.trim());
+      current = tag;
+    } else {
+      current += (current ? ' ' : '') + tag;
+    }
+  }
+  if (current.trim()) chunks.push(current.trim());
+  return chunks;
+}
+
+// Fetch thành viên an toàn với timeout, tuyệt đối KHÔNG gây treo bot
+async function safeGetGuildMembers(guild, targetRoleId = null) {
+  let fetchWarning = null;
+  const lastFetch = memberFetchTimestamps.get(guild.id) || 0;
+  const shouldFetch = Date.now() - lastFetch > MEMBER_CACHE_TTL_MS;
+
+  if (shouldFetch) {
+    try {
+      const fetchPromise = guild.members.fetch();
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('FETCH_TIMEOUT')), 5000)
+      );
+      await Promise.race([fetchPromise, timeoutPromise]);
+      memberFetchTimestamps.set(guild.id, Date.now());
+    } catch (err) {
+      fetchWarning =
+        err.message === 'FETCH_TIMEOUT'
+          ? '⚠️ Tải danh sách thành viên quá 5 giây nên bot tạm dùng bộ nhớ đệm (cache) để tránh treo.'
+          : '⚠️ Không thể tải đầy đủ danh sách thành viên (hãy kiểm tra đã bật **Server Members Intent** trong Discord Developer Portal chưa). Bot đang dùng dữ liệu cache hiện có.';
+    }
+  }
+
+  let members = [...guild.members.cache.values()].filter(m => !m.user.bot);
+  if (targetRoleId) {
+    members = members.filter(m => m.roles.cache.has(targetRoleId));
+  }
+
+  return { members, fetchWarning };
+}
+
+// Lấy tin nhắn bảng gốc an toàn
+async function fetchSessionMessage(session) {
+  if (!session?.channelId || !session?.messageId) return null;
+  try {
+    const channel = await client.channels.fetch(session.channelId);
+    if (!channel || !channel.messages) return null;
+    return await channel.messages.fetch(session.messageId);
+  } catch (err) {
+    return null;
+  }
+}
+
+// ===== GIAO DIỆN EMBED & MENU =====
+
 function buildEmbed(session) {
-  let total = 0;
-  CLASSES.forEach(c => total += (session.members?.[c.id]?.length || 0));
+  const { attending, busy, totalVoted } = getVotedCounts(session);
+  const statusBadge = session.isOpen ? '🟢 **ĐANG MỞ BÁO DANH**' : '🔴 **ĐÃ ĐÓNG BÁO DANH**';
+  const timeText = session.expiresAt
+    ? `<t:${Math.floor(session.expiresAt / 1000)}:R>`
+    : 'Không giới hạn';
+  const roleText = session.targetRoleId ? `<@&${session.targetRoleId}>` : 'Toàn server';
 
   const embed = new EmbedBuilder()
-    .setTitle(`⚔️ BẢNG BÁO DANH: ${session.title}`)
+    .setAuthor({ name: 'HỆ THỐNG ĐIỂM DANH BANG CHIẾN' })
+    .setTitle(`⚔️ ${session.title}`)
     .setThumbnail(BANNER_IMAGE)
-    .setColor(session.isOpen ? '#0099FF' : '#FF0000')
+    .setColor(session.isOpen ? '#2B90FF' : '#ED4245')
+    .setDescription(
+      `Chọn **môn phái** bên dưới để điểm danh hoặc bấm **Báo Bận** nếu không tham gia được.\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━━━━━━━`
+    )
     .addFields(
-      { name: '📌 Trạng thái', value: session.isOpen ? '🟢 **ĐANG MỞ BÁO DANH**' : '🔴 **ĐÃ ĐÓNG**', inline: true },
-      { name: '⏳ Thời hạn', value: session.expiresAt ? `<t:${Math.floor(session.expiresAt / 1000)}:R>` : 'Không giới hạn', inline: true },
-      { name: `👥 Tổng số tham gia: **${total}** người`, value: '─────────────────────────────', inline: false }
+      { name: '📌 Trạng thái', value: statusBadge, inline: true },
+      { name: '⏳ Thời hạn', value: timeText, inline: true },
+      { name: '🎯 Phạm vi', value: roleText, inline: true },
+      {
+        name: `📊 Thống kê nhanh`,
+        value: `✅ Tham gia: **${attending}**  •  ⏳ Báo bận: **${busy}**  •  📝 Đã phản hồi: **${totalVoted}**`,
+        inline: false
+      }
     );
 
   if (session.busyList?.length > 0) {
-    const busyText = session.busyList.map((b, i) => `${i + 1}. <@${b.userId}> | **${b.ingame}** (${b.reason})`).join('\n');
-    embed.addFields({ name: `⚠️ Báo Bận (${session.busyList.length})`, value: busyText, inline: false });
+    const busyLines = session.busyList.map(
+      (b, i) => `${i + 1}. <@${b.userId}> • **${b.ingame}** — *${b.reason}*`
+    );
+    embed.addFields({
+      name: `⏳ Danh sách Báo Bận (${session.busyList.length})`,
+      value: truncateFieldLines(busyLines, 1000),
+      inline: false
+    });
   }
+
+  // Divider nhẹ trước danh sách môn phái
+  embed.addFields({ name: '⚔️ Quân số theo Môn Phái', value: '\u200b', inline: false });
 
   CLASSES.forEach(c => {
     const list = session.members?.[c.id] || [];
-    const text = list.length > 0 ? list.map((m, i) => `${i + 1}. <@${m.userId}> (${m.name})`).join('\n') : '*Chưa có ai*';
-    embed.addFields({ name: `${getEmojiString(c.emoji)} ${c.name} (${list.length})`, value: text, inline: true });
+    const lines = list.map((m, i) => `${i + 1}. <@${m.userId}> (${m.name})`);
+    embed.addFields({
+      name: `${getEmojiString(c.emoji)} ${c.name} (${list.length})`,
+      value: truncateFieldLines(lines, 1000),
+      inline: true
+    });
   });
 
-  embed.setFooter({ text: `Cập nhật lúc: ${new Date().toLocaleTimeString('vi-VN')}` });
+  embed.setFooter({
+    text: `Cập nhật lúc ${new Date().toLocaleTimeString('vi-VN')} • Bấm Quản Lý để kiểm tra & nhắc vote`
+  });
+
   return embed;
 }
 
 function buildSummaryEmbed(session) {
-  let total = 0;
-  CLASSES.forEach(c => total += (session.members?.[c.id]?.length || 0));
+  const { attending, busy, totalVoted } = getVotedCounts(session);
 
   const embed = new EmbedBuilder()
+    .setAuthor({ name: 'BÁO CÁO KẾT THÚC PHIÊN' })
     .setTitle(`📊 TỔNG KẾT ĐIỂM DANH: ${session.title}`)
     .setThumbnail(BANNER_IMAGE)
-    .setColor('#00FF66')
-    .setDescription(`🔒 **Phiên điểm danh đã chính thức khép lại!**\nThống kê tổng hợp số lượng đệ tử các môn phái tham gia:`)
+    .setColor('#57F287')
+    .setDescription(
+      `🔒 **Phiên điểm danh đã chính thức khép lại!**\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━━━━━━━`
+    )
     .addFields(
-      { name: '👥 Tổng người tham gia', value: `**${total}** thành viên`, inline: true },
-      { name: '⚠️ Tổng số báo bận', value: `**${session.busyList?.length || 0}** người`, inline: true }
+      { name: '👥 Tham gia', value: `**${attending}** thành viên`, inline: true },
+      { name: '⏳ Báo bận', value: `**${busy}** thành viên`, inline: true },
+      { name: '📝 Tổng phản hồi', value: `**${totalVoted}** thành viên`, inline: true }
     );
 
-  let classSummaryText = CLASSES.map(c => {
+  const classSummaryText = CLASSES.map(c => {
     const count = session.members?.[c.id]?.length || 0;
     return `${getEmojiString(c.emoji)} **${c.name}**: \`${count}\` đệ tử`;
   }).join('\n');
 
-  embed.addFields({ name: '⚔️ Phân chia lực lượng môn phái', value: classSummaryText, inline: false });
+  embed.addFields({
+    name: '⚔️ Phân chia lực lượng môn phái',
+    value: classSummaryText,
+    inline: false
+  });
 
   if (session.busyList?.length > 0) {
-    const busySummary = session.busyList.map((b, i) => `${i + 1}. <@${b.userId}> (${b.ingame}) - Lý do: *${b.reason}*`).join('\n');
-    embed.addFields({ name: '📝 Danh sách báo bận chi tiết', value: busySummary, inline: false });
+    const busyLines = session.busyList.map(
+      (b, i) => `${i + 1}. <@${b.userId}> (**${b.ingame}**) — *${b.reason}*`
+    );
+    embed.addFields({
+      name: '📝 Danh sách báo bận chi tiết',
+      value: truncateFieldLines(busyLines, 1000),
+      inline: false
+    });
   }
 
-  embed.setFooter({ text: `Hoàn tất tổng kết lúc: ${new Date().toLocaleTimeString('vi-VN')}` });
+  embed.setFooter({ text: `Hoàn tất tổng kết lúc ${new Date().toLocaleTimeString('vi-VN')}` });
   return embed;
+}
+
+function buildAdminPanel(session) {
+  const { attending, busy, totalVoted } = getVotedCounts(session);
+  const roleDisplay = session.targetRoleId
+    ? `<@&${session.targetRoleId}>`
+    : 'Toàn server (trừ Bot)';
+
+  const embed = new EmbedBuilder()
+    .setTitle(`🛠️ Bảng Điều Khiển: ${session.title}`)
+    .setColor('#5865F2')
+    .setDescription(
+      `Quản lý phiên điểm danh, kiểm tra danh sách vote và nhắc nhở thành viên chưa phản hồi.\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━━━━━━━`
+    )
+    .addFields(
+      { name: '📌 Trạng thái', value: session.isOpen ? '🟢 Đang mở' : '🔴 Đã đóng', inline: true },
+      { name: '📊 Phản hồi', value: `**${totalVoted}** (${attending} tham gia / ${busy} bận)`, inline: true },
+      { name: '🎯 Role lọc vote', value: roleDisplay, inline: false }
+    )
+    .setFooter({ text: 'Mẹo: Chọn Role bên dưới để chỉ kiểm tra & nhắc đúng thành viên Bang.' });
+
+  const adminButtons = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`adm_check_${session.messageId}`)
+      .setLabel('Kiểm Tra Vote')
+      .setEmoji('📋')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId(`adm_remind_${session.messageId}`)
+      .setLabel('Nhắc Vote')
+      .setEmoji('📣')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`adm_edit_${session.messageId}`)
+      .setLabel('Đổi Tên')
+      .setEmoji('✏️')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(`adm_export_${session.messageId}`)
+      .setLabel('Xuất JSON')
+      .setEmoji('📄')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(`adm_close_${session.messageId}`)
+      .setLabel('Đóng Phiên')
+      .setEmoji('🛑')
+      .setStyle(ButtonStyle.Danger)
+  );
+
+  const roleSelectRow = new ActionRowBuilder().addComponents(
+    new RoleSelectMenuBuilder()
+      .setCustomId(`adm_role_${session.messageId}`)
+      .setPlaceholder('🎯 Chọn Role cần kiểm tra / nhắc vote (tùy chọn)')
+      .setMinValues(0)
+      .setMaxValues(1)
+  );
+
+  return { embeds: [embed], components: [adminButtons, roleSelectRow] };
 }
 
 function buildComponents(isOpen = true) {
@@ -140,10 +362,8 @@ function buildComponents(isOpen = true) {
 
   CLASSES.forEach((c, idx) => {
     if (idx > 0 && idx % 4 === 0) {
-      if (rows.length < 3) {
-        rows.push(currentRow);
-        currentRow = new ActionRowBuilder();
-      }
+      rows.push(currentRow);
+      currentRow = new ActionRowBuilder();
     }
     currentRow.addComponents(
       new ButtonBuilder()
@@ -155,17 +375,42 @@ function buildComponents(isOpen = true) {
     );
   });
 
-  if (currentRow.components.length > 0 && rows.length < 3) rows.push(currentRow);
+  if (currentRow.components.length > 0) rows.push(currentRow);
 
-  rows.push(new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('a_cancel').setLabel('Hủy ĐK').setEmoji('❌').setStyle(ButtonStyle.Danger).setDisabled(!isOpen),
-    new ButtonBuilder().setCustomId('a_busy').setLabel('Báo Bận').setEmoji('⏳').setStyle(ButtonStyle.Secondary).setDisabled(!isOpen),
-    new ButtonBuilder().setCustomId('a_cancelbusy').setLabel('Hủy Bận').setEmoji('🗑️').setStyle(ButtonStyle.Secondary).setDisabled(!isOpen)
-  ));
+  // Hàng hành động phụ (giữ nguyên toàn bộ nút)
+  rows.push(
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('a_busy')
+        .setLabel('Báo Bận')
+        .setEmoji('⏳')
+        .setStyle(ButtonStyle.Primary)
+        .setDisabled(!isOpen),
+      new ButtonBuilder()
+        .setCustomId('a_cancelbusy')
+        .setLabel('Hủy Bận')
+        .setEmoji('🗑️')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(!isOpen),
+      new ButtonBuilder()
+        .setCustomId('a_cancel')
+        .setLabel('Hủy ĐK')
+        .setEmoji('❌')
+        .setStyle(ButtonStyle.Danger)
+        .setDisabled(!isOpen)
+    )
+  );
 
-  rows.push(new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('a_admin').setLabel('Quản Lý').setEmoji('🛠️').setStyle(ButtonStyle.Primary)
-  ));
+  // Hàng quản trị
+  rows.push(
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('a_admin')
+        .setLabel('Quản Lý & Kiểm Tra Vote')
+        .setEmoji('🛠️')
+        .setStyle(ButtonStyle.Success)
+    )
+  );
 
   return rows;
 }
@@ -182,9 +427,25 @@ client.on(Events.ClientReady, async () => {
         new SlashCommandBuilder()
           .setName('tao-phien')
           .setDescription('Tạo phiên điểm danh Bang chiến')
-          .addStringOption(opt => opt.setName('ten').setDescription('Tên phiên điểm danh').setRequired(true))
-          .addNumberOption(opt => opt.setName('gio').setDescription('Thời gian mở (giờ)').setRequired(false))
-          .addChannelOption(opt => opt.setName('kenh').setDescription('Kênh gửi bảng').addChannelTypes(ChannelType.GuildText).setRequired(false))
+          .addStringOption(opt =>
+            opt.setName('ten').setDescription('Tên phiên điểm danh').setRequired(true)
+          )
+          .addNumberOption(opt =>
+            opt.setName('gio').setDescription('Thời gian mở (giờ)').setRequired(false)
+          )
+          .addChannelOption(opt =>
+            opt
+              .setName('kenh')
+              .setDescription('Kênh gửi bảng')
+              .addChannelTypes(ChannelType.GuildText)
+              .setRequired(false)
+          )
+          .addRoleOption(opt =>
+            opt
+              .setName('role')
+              .setDescription('Role cần kiểm tra & nhắc vote (để trống = toàn server)')
+              .setRequired(false)
+          )
       ]
     });
     console.log('✅ Đã cập nhật xong hệ thống Slash Command!');
@@ -199,26 +460,27 @@ client.on(Events.InteractionCreate, async (interaction) => {
   try {
     // 1. SLASH COMMANDS
     if (interaction.isChatInputCommand()) {
-      const { commandName } = interaction;
-
-      if (commandName === 'tao-phien') {
+      if (interaction.commandName === 'tao-phien') {
         const title = interaction.options.getString('ten');
         const hours = interaction.options.getNumber('gio');
         const channel = interaction.options.getChannel('kenh') || interaction.channel;
+        const targetRole = interaction.options.getRole('role');
 
-        await interaction.reply({ content: `⏳ Đang tạo phiên điểm danh...`, ephemeral: true });
+        await interaction.deferReply({ ephemeral: true });
 
-        const expiresAt = hours ? Date.now() + (hours * 3600 * 1000) : null;
+        const expiresAt = hours ? Date.now() + hours * 3600 * 1000 : null;
         const session = {
           id: Date.now().toString(),
           creatorId: interaction.user.id,
+          channelId: channel.id,
           title,
           isOpen: true,
           expiresAt,
+          targetRoleId: targetRole ? targetRole.id : null,
           members: {},
           busyList: []
         };
-        CLASSES.forEach(c => session.members[c.id] = []);
+        CLASSES.forEach(c => (session.members[c.id] = []));
 
         const sentMsg = await channel.send({
           embeds: [buildEmbed(session)],
@@ -228,7 +490,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
         session.messageId = sentMsg.id;
         activeSessions.set(sentMsg.id, session);
 
-        await interaction.editReply({ content: `✅ Đã tạo bảng điểm danh thành công tại <#${channel.id}>!` });
+        await interaction.editReply({
+          content: `✅ Đã tạo bảng điểm danh thành công tại <#${channel.id}>!${targetRole ? `\n🎯 Phạm vi kiểm tra vote: <@&${targetRole.id}>` : ''}`
+        });
 
         if (expiresAt) {
           setTimeout(async () => {
@@ -237,15 +501,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
               try {
                 const msg = await channel.messages.fetch(sentMsg.id);
                 if (msg) {
-                  await msg.edit({ content: '⏰ **Phiên điểm danh đã tự động ĐÓNG!**', embeds: [buildEmbed(session)], components: buildComponents(false) });
+                  await msg.edit({
+                    content: '⏰ **Phiên điểm danh đã tự động ĐÓNG!**',
+                    embeds: [buildEmbed(session)],
+                    components: buildComponents(false)
+                  });
                   const jsonAttachment = createJSONAttachment(session);
-                  await channel.send({ 
+                  await channel.send({
                     content: '📄 **Dữ liệu điểm danh dạng JSON:**',
-                    embeds: [buildSummaryEmbed(session)], 
-                    files: [jsonAttachment] 
+                    embeds: [buildSummaryEmbed(session)],
+                    files: [jsonAttachment]
                   });
                 }
-              } catch (err) {}
+              } catch (err) {
+                console.error('Lỗi tự động đóng phiên:', err);
+              }
             }
           }, hours * 3600 * 1000);
         }
@@ -253,41 +523,255 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
     }
 
-    // 2. PHÂN LOẠI BUTTON VÀ MODAL ĐIỂM DANH
+    // 2. ROLE SELECT MENU (TRONG BẢNG QUẢN LÝ)
+    if (interaction.isRoleSelectMenu() && interaction.customId.startsWith('adm_role_')) {
+      const targetMsgId = interaction.customId.replace('adm_role_', '');
+      const session = activeSessions.get(targetMsgId);
+
+      await interaction.deferUpdate().catch(() => {});
+      if (!session) {
+        return await interaction.followUp({
+          content: '⚠️ Dữ liệu phiên không tồn tại trên bộ nhớ tạm!',
+          ephemeral: true
+        });
+      }
+      if (!hasAdminPermission(interaction, session)) {
+        return await interaction.followUp({
+          content: '🚫 Bạn không có quyền thay đổi cài đặt phiên này!',
+          ephemeral: true
+        });
+      }
+
+      session.targetRoleId = interaction.values[0] || null;
+
+      // Cập nhật lại panel quản lý và bảng gốc
+      await interaction.editReply(buildAdminPanel(session)).catch(() => {});
+      const boardMsg = await fetchSessionMessage(session);
+      if (boardMsg) {
+        await boardMsg.edit({ embeds: [buildEmbed(session)] }).catch(() => {});
+      }
+
+      return await interaction.followUp({
+        content: session.targetRoleId
+          ? `🎯 Đã đặt phạm vi kiểm tra & nhắc vote theo role: <@&${session.targetRoleId}>`
+          : '🎯 Đã đặt lại phạm vi kiểm tra & nhắc vote: **Toàn server (trừ Bot)**',
+        ephemeral: true
+      });
+    }
+
+    // 3. BUTTON & MODAL
     if (interaction.isButton() || interaction.isModalSubmit()) {
-      const msgId = interaction.message?.id;
-      let session = activeSessions.get(msgId);
+      const customId = interaction.customId;
 
-      if (interaction.isButton() && interaction.customId === 'a_admin') {
+      // ---- MỞ BẢNG QUẢN LÝ ----
+      if (interaction.isButton() && customId === 'a_admin') {
         await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const session = activeSessions.get(interaction.message?.id);
 
-        if (!session) return await interaction.editReply({ content: '⚠️ Dữ liệu phiên không tồn tại trên bộ nhớ tạm!' });
-
-        const isOwner = session.creatorId === interaction.user.id;
-        const isServerOwner = interaction.guild?.ownerId === interaction.user.id;
-        const isAdmin = interaction.memberPermissions?.has(PermissionsBitField.Flags.Administrator);
-        const hasManagerRole = interaction.member?.roles?.cache.some(r => 
-          ['điều phối', 'quản lý', 'quản lí', 'dieu phoi', 'quan ly'].includes(r.name.toLowerCase())
-        );
-
-        if (!isOwner && !isServerOwner && !isAdmin && !hasManagerRole) {
-          return await interaction.editReply({ 
-            content: '🚫 **Chỉ Chủ Server, Người Tạo Phiên, Điều Phối hoặc Quản Lý mới có thể mở menu này!**' 
+        if (!session) {
+          return await interaction.editReply({
+            content: '⚠️ Dữ liệu phiên không tồn tại trên bộ nhớ tạm!'
           });
         }
 
-        const adminRow = new ActionRowBuilder().addComponents(
-          new ButtonBuilder().setCustomId('adm_close').setLabel('Đóng Phiên').setEmoji('🛑').setStyle(ButtonStyle.Danger),
-          new ButtonBuilder().setCustomId('adm_edit').setLabel('Đổi Tên').setEmoji('✏️').setStyle(ButtonStyle.Primary),
-          new ButtonBuilder().setCustomId('adm_export_json').setLabel('Xuất JSON').setEmoji('📄').setStyle(ButtonStyle.Success)
-        );
-        return await interaction.editReply({ content: '🛠️ **Bảng điều khiển admin:**', components: [adminRow] });
+        if (!hasAdminPermission(interaction, session)) {
+          return await interaction.editReply({
+            content:
+              '🚫 **Chỉ Chủ Server, Người Tạo Phiên, Điều Phối hoặc Quản Lý mới có thể mở menu này!**'
+          });
+        }
+
+        return await interaction.editReply(buildAdminPanel(session));
       }
 
-      if (interaction.isButton() && interaction.customId === 'adm_export_json') {
+      // ---- KIỂM TRA AI ĐÃ VOTE / CHƯA VOTE ----
+      if (interaction.isButton() && customId.startsWith('adm_check_')) {
         await interaction.deferReply({ ephemeral: true }).catch(() => {});
-        const parentMsg = interaction.message.reference?.messageId;
-        const targetSession = activeSessions.get(parentMsg) || session;
+        const targetMsgId = customId.replace('adm_check_', '');
+        const session = activeSessions.get(targetMsgId);
+
+        if (!session) {
+          return await interaction.editReply({ content: '⚠️ Không tìm thấy dữ liệu phiên này!' });
+        }
+        if (!hasAdminPermission(interaction, session)) {
+          return await interaction.editReply({ content: '🚫 Bạn không có quyền thực hiện thao tác này!' });
+        }
+
+        const { members, fetchWarning } = await safeGetGuildMembers(
+          interaction.guild,
+          session.targetRoleId
+        );
+        const votedIds = getVotedUserIds(session);
+
+        const votedList = members.filter(m => votedIds.has(m.id));
+        const unvotedList = members.filter(m => !votedIds.has(m.id));
+        const totalTarget = members.length;
+        const percent = totalTarget > 0 ? Math.round((votedList.length / totalTarget) * 100) : 0;
+
+        const checkEmbed = new EmbedBuilder()
+          .setTitle(`📋 KIỂM TRA VOTE: ${session.title}`)
+          .setColor('#FEE75C')
+          .setDescription(
+            `🎯 Phạm vi: ${session.targetRoleId ? `<@&${session.targetRoleId}>` : 'Toàn server (trừ Bot)'}\n` +
+            `📈 Tiến độ: \`${makeProgressBar(votedList.length, totalTarget)}\` **${percent}%** (${votedList.length}/${totalTarget})\n` +
+            (fetchWarning ? `\n${fetchWarning}\n` : '') +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━━━`
+          )
+          .addFields(
+            {
+              name: `✅ Đã vote / báo bận (${votedList.length})`,
+              value: truncateFieldLines(votedList.map((m, i) => `${i + 1}. <@${m.id}>`), 1000),
+              inline: true
+            },
+            {
+              name: `⏳ Chưa vote (${unvotedList.length})`,
+              value: truncateFieldLines(unvotedList.map((m, i) => `${i + 1}. <@${m.id}>`), 1000),
+              inline: true
+            }
+          )
+          .setFooter({ text: `Kiểm tra lúc ${new Date().toLocaleTimeString('vi-VN')}` });
+
+        const files = [];
+        // Nếu danh sách quá dài (> 35 người), đính kèm thêm file .txt để không sót tên nào
+        if (votedList.length > 35 || unvotedList.length > 35) {
+          const reportText = [
+            `BÁO CÁO KIỂM TRA VOTE: ${session.title}`,
+            `Tiến độ: ${votedList.length}/${totalTarget} (${percent}%)`,
+            ``,
+            `=== ĐÃ VOTE (${votedList.length}) ===`,
+            ...votedList.map((m, i) => `${i + 1}. ${m.user.tag} (${m.displayName})`),
+            ``,
+            `=== CHƯA VOTE (${unvotedList.length}) ===`,
+            ...unvotedList.map((m, i) => `${i + 1}. ${m.user.tag} (${m.displayName})`)
+          ].join('\n');
+
+          files.push(
+            new AttachmentBuilder(Buffer.from(reportText, 'utf-8'), {
+              name: `kiem_tra_vote_${session.id}.txt`
+            })
+          );
+        }
+
+        return await interaction.editReply({ embeds: [checkEmbed], files });
+      }
+
+      // ---- MỞ MODAL NHẮC VOTE KÈM TIN NHẮN TÙY CHỈNH ----
+      if (interaction.isButton() && customId.startsWith('adm_remind_')) {
+        const targetMsgId = customId.replace('adm_remind_', '');
+        const session = activeSessions.get(targetMsgId);
+
+        if (!session) {
+          return await interaction.reply({
+            content: '⚠️ Không tìm thấy dữ liệu phiên này!',
+            ephemeral: true
+          });
+        }
+        if (!hasAdminPermission(interaction, session)) {
+          return await interaction.reply({
+            content: '🚫 Bạn không có quyền thực hiện thao tác này!',
+            ephemeral: true
+          });
+        }
+
+        const modal = new ModalBuilder()
+          .setCustomId(`modal_remind_${targetMsgId}`)
+          .setTitle('Nhắc Vote Thành Viên Chưa Điểm Danh')
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId('remind_message')
+                .setLabel('Nội dung tin nhắn nhắc nhở')
+                .setPlaceholder('VD: Mọi người vào điểm danh Bang chiến gấp nhé!')
+                .setValue(`Mọi người nhanh tay vào điểm danh **${session.title}** nhé!`.slice(0, 100))
+                .setStyle(TextInputStyle.Paragraph)
+                .setRequired(true)
+            )
+          );
+        return await interaction.showModal(modal);
+      }
+
+      // ---- XỬ LÝ GỬI NHẮC VOTE ----
+      if (interaction.isModalSubmit() && customId.startsWith('modal_remind_')) {
+        await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const targetMsgId = customId.replace('modal_remind_', '');
+        const session = activeSessions.get(targetMsgId);
+
+        if (!session) {
+          return await interaction.editReply({ content: '⚠️ Không tìm thấy dữ liệu phiên này!' });
+        }
+        if (!hasAdminPermission(interaction, session)) {
+          return await interaction.editReply({ content: '🚫 Bạn không có quyền thực hiện thao tác này!' });
+        }
+
+        const customMsg = interaction.fields.getTextInputValue('remind_message').trim();
+        const { members, fetchWarning } = await safeGetGuildMembers(
+          interaction.guild,
+          session.targetRoleId
+        );
+        const votedIds = getVotedUserIds(session);
+        const unvotedIds = members.filter(m => !votedIds.has(m.id)).map(m => m.id);
+
+        if (unvotedIds.length === 0) {
+          return await interaction.editReply({
+            content: `🎉 **Tuyệt vời!** Tất cả thành viên trong phạm vi đã vote/báo bận hết rồi!${fetchWarning ? `\n${fetchWarning}` : ''}`
+          });
+        }
+
+        // Gửi vào đúng kênh chứa bảng điểm danh
+        let targetChannel = interaction.channel;
+        try {
+          if (session.channelId) {
+            targetChannel = await client.channels.fetch(session.channelId);
+          }
+        } catch (e) {}
+
+        const boardLink = session.channelId && session.messageId
+          ? `\n🔗 [Bấm vào đây để tới bảng điểm danh](https://discord.com/channels/${interaction.guildId}/${session.channelId}/${session.messageId})`
+          : '';
+
+        const headerEmbed = new EmbedBuilder()
+          .setTitle(`📣 NHẮC NHỞ ĐIỂM DANH: ${session.title}`)
+          .setColor('#FFA500')
+          .setDescription(
+            `${customMsg}\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `⏳ Hiện còn **${unvotedIds.length}** thành viên chưa phản hồi.${boardLink}`
+          )
+          .setFooter({ text: `Gửi bởi ${interaction.user.tag}` });
+
+        const mentionChunks = chunkMentions(unvotedIds, 1600);
+
+        try {
+          // Tin đầu gửi kèm Embed + đợt tag đầu tiên
+          await targetChannel.send({
+            content: `🔔 ${mentionChunks[0]}`,
+            embeds: [headerEmbed],
+            allowedMentions: { users: unvotedIds.slice(0, 100) }
+          });
+
+          // Nếu quá đông thì chia nhỏ các đợt tag tiếp theo để không lỗi 2000 ký tự
+          for (let i = 1; i < mentionChunks.length; i++) {
+            await targetChannel.send({
+              content: `🔔 *(Tiếp)* ${mentionChunks[i]}`
+            });
+          }
+        } catch (err) {
+          console.error('Lỗi gửi tin nhắc vote:', err);
+          return await interaction.editReply({
+            content: '⚠️ Không thể gửi tin nhắn nhắc vote vào kênh (kiểm tra quyền gửi tin nhắn của bot).'
+          });
+        }
+
+        return await interaction.editReply({
+          content: `✅ Đã gửi nhắc vote kèm tin nhắn tới **${unvotedIds.length}** thành viên chưa vote tại <#${targetChannel.id}>!${fetchWarning ? `\n${fetchWarning}` : ''}`
+        });
+      }
+
+      // ---- XUẤT JSON ----
+      if (interaction.isButton() && customId.startsWith('adm_export_')) {
+        await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const targetMsgId = customId.replace('adm_export_', '');
+        const targetSession = activeSessions.get(targetMsgId);
 
         if (!targetSession) {
           return await interaction.editReply({ content: '⚠️ Không tìm thấy dữ liệu phiên này!' });
@@ -300,79 +784,141 @@ client.on(Events.InteractionCreate, async (interaction) => {
         });
       }
 
-      if (interaction.isButton() && interaction.customId === 'adm_close') {
+      // ---- ĐÓNG PHIÊN ----
+      if (interaction.isButton() && customId.startsWith('adm_close_')) {
         await interaction.deferReply({ ephemeral: true }).catch(() => {});
-        const parentMsg = interaction.message.reference?.messageId;
-        const targetSession = activeSessions.get(parentMsg) || session;
+        const targetMsgId = customId.replace('adm_close_', '');
+        const targetSession = activeSessions.get(targetMsgId);
 
-        if (targetSession && targetSession.isOpen) {
+        if (!targetSession) {
+          return await interaction.editReply({ content: '⚠️ Không tìm thấy dữ liệu phiên này!' });
+        }
+        if (!hasAdminPermission(interaction, targetSession)) {
+          return await interaction.editReply({ content: '🚫 Bạn không có quyền đóng phiên này!' });
+        }
+
+        if (targetSession.isOpen) {
           targetSession.isOpen = false;
           try {
-            const msg = await interaction.channel.messages.fetch(targetSession.messageId);
+            const msg = await fetchSessionMessage(targetSession);
             if (msg) {
-              await msg.edit({ content: '🛑 **Phiên điểm danh đã được ĐÓNG bởi Quản Trị Viên!**', embeds: [buildEmbed(targetSession)], components: buildComponents(false) });
+              await msg.edit({
+                content: '🛑 **Phiên điểm danh đã được ĐÓNG bởi Quản Trị Viên!**',
+                embeds: [buildEmbed(targetSession)],
+                components: buildComponents(false)
+              });
             }
+            const targetChannel = targetSession.channelId
+              ? await client.channels.fetch(targetSession.channelId)
+              : interaction.channel;
             const jsonAttachment = createJSONAttachment(targetSession);
-            await interaction.channel.send({ 
+            await targetChannel.send({
               content: '📄 **Dữ liệu điểm danh dạng JSON:**',
-              embeds: [buildSummaryEmbed(targetSession)], 
-              files: [jsonAttachment] 
+              embeds: [buildSummaryEmbed(targetSession)],
+              files: [jsonAttachment]
             });
-          } catch (e) {}
+          } catch (e) {
+            console.error('Lỗi khi đóng phiên:', e);
+          }
         }
-        return await interaction.editReply({ content: '🛑 Đã đóng phiên và xuất bảng tổng kết kèm file JSON!' });
+        return await interaction.editReply({
+          content: '🛑 Đã đóng phiên và xuất bảng tổng kết kèm file JSON!'
+        });
       }
 
-      if (interaction.isButton() && interaction.customId === 'adm_edit') {
+      // ---- MỞ MODAL ĐỔI TÊN ----
+      if (interaction.isButton() && customId.startsWith('adm_edit_')) {
+        const targetMsgId = customId.replace('adm_edit_', '');
+        const targetSession = activeSessions.get(targetMsgId);
+
+        if (!targetSession) {
+          return await interaction.reply({
+            content: '⚠️ Không tìm thấy dữ liệu phiên này!',
+            ephemeral: true
+          });
+        }
+        if (!hasAdminPermission(interaction, targetSession)) {
+          return await interaction.reply({
+            content: '🚫 Bạn không có quyền đổi tên phiên này!',
+            ephemeral: true
+          });
+        }
+
         const modal = new ModalBuilder()
-          .setCustomId('modal_edit')
+          .setCustomId(`modal_edit_${targetMsgId}`)
           .setTitle('Đổi tên phiên điểm danh')
           .addComponents(
             new ActionRowBuilder().addComponents(
-              new TextInputBuilder().setCustomId('new_title').setLabel('Tên mới').setStyle(TextInputStyle.Short).setRequired(true)
+              new TextInputBuilder()
+                .setCustomId('new_title')
+                .setLabel('Tên mới')
+                .setValue(targetSession.title.slice(0, 100))
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true)
             )
           );
         return await interaction.showModal(modal);
       }
 
-      if (interaction.isModalSubmit() && interaction.customId === 'modal_edit') {
-        await interaction.deferUpdate().catch(() => {});
-        if (session) {
-          session.title = interaction.fields.getTextInputValue('new_title');
-          try {
-            await interaction.message.edit({ embeds: [buildEmbed(session)] });
-          } catch (e) {}
+      // ---- XỬ LÝ ĐỔI TÊN (SỬA ĐÚNG BẢNG GỐC) ----
+      if (interaction.isModalSubmit() && customId.startsWith('modal_edit_')) {
+        await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const targetMsgId = customId.replace('modal_edit_', '');
+        const targetSession = activeSessions.get(targetMsgId);
+
+        if (!targetSession) {
+          return await interaction.editReply({ content: '⚠️ Không tìm thấy dữ liệu phiên này!' });
         }
-        return await interaction.followUp({ content: '✅ Đã cập nhật tên phiên!', ephemeral: true });
+
+        targetSession.title = interaction.fields.getTextInputValue('new_title').trim();
+        const msg = await fetchSessionMessage(targetSession);
+        if (msg) {
+          await msg.edit({ embeds: [buildEmbed(targetSession)] }).catch(() => {});
+        }
+        return await interaction.editReply({ content: '✅ Đã cập nhật tên phiên trên bảng gốc!' });
       }
+
+      // ---- CÁC NÚT ĐIỂM DANH CÔNG KHAI ----
+      const session = activeSessions.get(interaction.message?.id);
 
       if (session && !session.isOpen) {
-        return await interaction.reply({ content: '🔴 Phiên điểm danh này đã kết thúc!', ephemeral: true });
+        return await interaction.reply({
+          content: '🔴 Phiên điểm danh này đã kết thúc!',
+          ephemeral: true
+        });
       }
 
-      if (interaction.isButton() && interaction.customId.startsWith('c_')) {
-        const classId = interaction.customId.replace('c_', '');
+      if (interaction.isButton() && customId.startsWith('c_')) {
+        const classId = customId.replace('c_', '');
         const modal = new ModalBuilder()
           .setCustomId(`m_join_${classId}`)
           .setTitle('Điểm Danh Môn Phái')
           .addComponents(
             new ActionRowBuilder().addComponents(
-              new TextInputBuilder().setCustomId('ingame').setLabel('Tên nhân vật (In-game)').setStyle(TextInputStyle.Short).setRequired(true)
+              new TextInputBuilder()
+                .setCustomId('ingame')
+                .setLabel('Tên nhân vật (In-game)')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true)
             )
           );
         return await interaction.showModal(modal);
       }
 
-      if (interaction.isModalSubmit() && interaction.customId.startsWith('m_join_')) {
+      if (interaction.isModalSubmit() && customId.startsWith('m_join_')) {
         await interaction.deferUpdate().catch(() => {});
-        const classId = interaction.customId.replace('m_join_', '');
-        if (!session || !session.isOpen) return await interaction.followUp({ content: '⚠️ Phiên đã đóng!', ephemeral: true });
+        const classId = customId.replace('m_join_', '');
+        if (!session || !session.isOpen) {
+          return await interaction.followUp({ content: '⚠️ Phiên đã đóng!', ephemeral: true });
+        }
 
-        const ingame = interaction.fields.getTextInputValue('ingame');
+        const ingame = interaction.fields.getTextInputValue('ingame').trim();
 
         CLASSES.forEach(c => {
           if (session.members[c.id]) {
-            session.members[c.id] = session.members[c.id].filter(m => m.userId !== interaction.user.id);
+            session.members[c.id] = session.members[c.id].filter(
+              m => m.userId !== interaction.user.id
+            );
           }
         });
         session.busyList = session.busyList.filter(b => b.userId !== interaction.user.id);
@@ -383,34 +929,46 @@ client.on(Events.InteractionCreate, async (interaction) => {
         try {
           await interaction.message.edit({ embeds: [buildEmbed(session)] });
         } catch (e) {}
-        return await interaction.followUp({ content: `✅ Đã ghi nhận điểm danh!`, ephemeral: true });
+        return await interaction.followUp({ content: '✅ Đã ghi nhận điểm danh!', ephemeral: true });
       }
 
-      if (interaction.isButton() && interaction.customId === 'a_busy') {
+      if (interaction.isButton() && customId === 'a_busy') {
         const modal = new ModalBuilder()
           .setCustomId('m_busy')
           .setTitle('Báo Bận Vắng Mặt')
           .addComponents(
             new ActionRowBuilder().addComponents(
-              new TextInputBuilder().setCustomId('ingame').setLabel('Tên In-game').setStyle(TextInputStyle.Short).setRequired(true)
+              new TextInputBuilder()
+                .setCustomId('ingame')
+                .setLabel('Tên In-game')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true)
             ),
             new ActionRowBuilder().addComponents(
-              new TextInputBuilder().setCustomId('reason').setLabel('Lý do bận').setStyle(TextInputStyle.Paragraph).setRequired(true)
+              new TextInputBuilder()
+                .setCustomId('reason')
+                .setLabel('Lý do bận')
+                .setStyle(TextInputStyle.Paragraph)
+                .setRequired(true)
             )
           );
         return await interaction.showModal(modal);
       }
 
-      if (interaction.isModalSubmit() && interaction.customId === 'm_busy') {
+      if (interaction.isModalSubmit() && customId === 'm_busy') {
         await interaction.deferUpdate().catch(() => {});
-        if (!session || !session.isOpen) return await interaction.followUp({ content: '⚠️ Phiên đã đóng!', ephemeral: true });
+        if (!session || !session.isOpen) {
+          return await interaction.followUp({ content: '⚠️ Phiên đã đóng!', ephemeral: true });
+        }
 
-        const ingame = interaction.fields.getTextInputValue('ingame');
-        const reason = interaction.fields.getTextInputValue('reason');
+        const ingame = interaction.fields.getTextInputValue('ingame').trim();
+        const reason = interaction.fields.getTextInputValue('reason').trim();
 
         CLASSES.forEach(c => {
           if (session.members[c.id]) {
-            session.members[c.id] = session.members[c.id].filter(m => m.userId !== interaction.user.id);
+            session.members[c.id] = session.members[c.id].filter(
+              m => m.userId !== interaction.user.id
+            );
           }
         });
         session.busyList = session.busyList.filter(b => b.userId !== interaction.user.id);
@@ -419,10 +977,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
         try {
           await interaction.message.edit({ embeds: [buildEmbed(session)] });
         } catch (e) {}
-        return await interaction.followUp({ content: `⌛ Đã ghi nhận báo bận!`, ephemeral: true });
+        return await interaction.followUp({ content: '⌛ Đã ghi nhận báo bận!', ephemeral: true });
       }
 
-      if (interaction.isButton() && interaction.customId === 'a_cancelbusy') {
+      if (interaction.isButton() && customId === 'a_cancelbusy') {
         await interaction.deferUpdate().catch(() => {});
         if (!session || !session.isOpen) return;
         session.busyList = session.busyList.filter(b => b.userId !== interaction.user.id);
@@ -432,13 +990,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return await interaction.followUp({ content: '🗑️ Đã xóa thông tin báo bận!', ephemeral: true });
       }
 
-      if (interaction.isButton() && interaction.customId === 'a_cancel') {
+      if (interaction.isButton() && customId === 'a_cancel') {
         await interaction.deferUpdate().catch(() => {});
         if (!session || !session.isOpen) return;
 
         CLASSES.forEach(c => {
           if (session.members[c.id]) {
-            session.members[c.id] = session.members[c.id].filter(m => m.userId !== interaction.user.id);
+            session.members[c.id] = session.members[c.id].filter(
+              m => m.userId !== interaction.user.id
+            );
           }
         });
         session.busyList = session.busyList.filter(b => b.userId !== interaction.user.id);
@@ -448,7 +1008,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return await interaction.followUp({ content: '❌ Đã hủy đăng ký điểm danh!', ephemeral: true });
       }
     }
-
   } catch (err) {
     console.error('Lỗi khi xử lý Interaction:', err);
   }
